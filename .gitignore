@@ -1,0 +1,6 @@
+stereo/*.o
+stereo/stereovisionforadas
+stereo/out/
+stereo/data/
+__pycache__/
+.DS_Store
