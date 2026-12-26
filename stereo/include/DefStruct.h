@@ -103,12 +103,16 @@ struct StereoCamParam_t
 	int m_nWindowSize; ///< window size. It must be odd number.
 	double m_dBaseLine; ///< baseline, unit : meters1
 	double m_dMaxDist; ///< Maximum distance value, unit : meters
+	int m_nDisp12MaxDiff; ///< left-right check tolerance in px, -1 = off (the original)
+	int m_nUniquenessRatio; ///< StereoBM uniqueness ratio
 	CameraParam_t objCamParam;
 	StereoCamParam_t(){
 		m_nNumberOfDisp = 80;
 		m_nWindowSize = 9;
 		m_dBaseLine = 0.;
 		m_dMaxDist = 50.0;
+		m_nDisp12MaxDiff = -1;
+		m_nUniquenessRatio = 5;
 	}
 };
 

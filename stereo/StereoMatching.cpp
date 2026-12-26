@@ -30,11 +30,11 @@ void CStereoMatching::SetParamOCVStereo(StereoCamParam_t& objStereoParam)
 	bm->setMinDisparity(0);
 	bm->setNumDisparities(m_objStereoParam.m_nNumberOfDisp);
 	bm->setTextureThreshold(10);		/// SAD window response threshold : default=12
-	bm->setUniquenessRatio(5);			/// >(match_val - min_match)/min_match
+	bm->setUniquenessRatio(m_objStereoParam.m_nUniquenessRatio);	/// >(match_val - min_match)/min_match, 5 originally
 	bm->setSpeckleWindowSize(100);		//25;//9;
 	bm->setSpeckleRange(32);			//4;
 	//bm->setSmallerBlockSize(9);
-	//bm->setDisp12MaxDiff(1);
+	bm->setDisp12MaxDiff(m_objStereoParam.m_nDisp12MaxDiff);	/// -1 (off) originally
 #else
 	bm.state->preFilterCap = 31;
 	bm.state->SADWindowSize = m_objStereoParam.m_nWindowSize > 0 ? m_objStereoParam.m_nWindowSize : 9;
