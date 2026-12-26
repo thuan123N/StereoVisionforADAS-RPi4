@@ -20,6 +20,8 @@ CSI_ROTATION = 180  # the IMX219 is mounted upside down; set 0 to undo
 IDLE_STOP = 10      # seconds without viewers before a camera is stopped
 STEREO_BIN = os.path.expanduser('~/stereo/stereovisionforadas')
 KITTI_DIR = os.path.expanduser('~/stereo/out')
+# offline results served as /<name>/ : the page index.html plus numbered frames
+RESULT_DIRS = {'kitti': KITTI_DIR, 'yt': os.path.expanduser('~/stereo/yt/out')}
 CALIB_FILE = os.path.expanduser('~/stereo/calib/stereo.yml')  # written by calib.py
 
 
@@ -159,7 +161,7 @@ section.wide .view{aspect-ratio:1242/750}
 header a{color:#8ab4f8;margin-left:14px;font-size:14px}
 @media(max-width:480px){main{grid-template-columns:1fr}}
 </style>
-<header><h1>Raspberry Pi 4 · 2 camera<a href="/kitti/">Kết quả KITTI</a><a href="/calib">Hiệu chỉnh stereo</a></h1><span id="clock"></span></header>
+<header><h1>Raspberry Pi 4 · 2 camera<a href="/kitti/">Kết quả KITTI</a><a href="/yt/">Video thử</a><a href="/calib">Hiệu chỉnh stereo</a></h1><span id="clock"></span></header>
 <main>
  <section data-cam="csi"><div class="bar"><span class="name">Camera CSI · IMX219</span><span class="st">Đang kết nối…</span></div>
   <div class="view"><img alt="Camera CSI"><div class="msg">Đang mở camera…</div></div>
@@ -353,15 +355,16 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, 'text/html; charset=utf-8', BOARD_PAGE)
         if path.startswith('/calib/'):
             return self.calib_get(path)
-        if path in ('/kitti', '/kitti/') or re.fullmatch(r'/kitti/\d{10}\.jpg', path):
-            name = 'index.html' if path.rstrip('/') == '/kitti' else path.rsplit('/', 1)[1]
+        m = re.fullmatch(r'/(\w+)(/(\d{10}\.jpg)?)?', path)
+        if m and m.group(1) in RESULT_DIRS:
+            if m.group(2) is None:
+                self.send_response(301); self.send_header('Location', path + '/'); self.end_headers(); return
+            name = m.group(3) or 'index.html'
             try:
-                with open(os.path.join(KITTI_DIR, name), 'rb') as f:
+                with open(os.path.join(RESULT_DIRS[m.group(1)], name), 'rb') as f:
                     body = f.read()
             except OSError:
                 return self.send(404, 'text/plain', b'not found')
-            if path == '/kitti':
-                self.send_response(301); self.send_header('Location', '/kitti/'); self.end_headers(); return
             return self.send(200, 'text/html; charset=utf-8' if name.endswith('.html') else 'image/jpeg', body)
         parts = path.strip('/').split('/')
         if len(parts) == 2 and parts[0] == 'stream' and parts[1] in CAMERAS:
