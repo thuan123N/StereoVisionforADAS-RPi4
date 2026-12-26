@@ -49,6 +49,10 @@ def capture(left_jpg, right_jpg, cols, rows):
     if cl is not None and cr is not None:
         with _lock:
             os.makedirs(PAIRS_DIR, exist_ok=True)
+            if _is_duplicate(cl, cols, rows):
+                result['duplicate'] = True
+                result['count'] = pair_count()
+                return result
             n = max([int(os.path.basename(p)[:3]) for p in glob.glob(os.path.join(PAIRS_DIR, '*.npz'))] + [0]) + 1
             base = os.path.join(PAIRS_DIR, f'{n:03d}')
             cv2.imwrite(base + '_L.jpg', left, [cv2.IMWRITE_JPEG_QUALITY, 95])
@@ -57,6 +61,20 @@ def capture(left_jpg, right_jpg, cols, rows):
         result['saved'] = True
     result['count'] = pair_count()
     return result
+
+
+DUP_PX = 20  # mean corner shift below this counts as the same pose
+
+
+def _is_duplicate(corners, cols, rows):
+    """True if a saved pair already has the board in about the same place (left image)."""
+    c = corners.reshape(-1, 2)
+    for path in glob.glob(os.path.join(PAIRS_DIR, '*.npz')):
+        d = np.load(path)
+        if int(d['cols']) == cols and int(d['rows']) == rows:
+            if np.abs(d['left'].reshape(-1, 2) - c).mean() < DUP_PX:
+                return True
+    return False
 
 
 def clear():

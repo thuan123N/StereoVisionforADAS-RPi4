@@ -249,6 +249,7 @@ function showPreview(){$('prevbox').hidden=false;$('preview').src='/calib/previe
 $('cap').onclick=async()=>{say('Đang chụp và tìm bàn cờ…');const r=await call('/calib/capture',$('cap'));
  if(r.error)return say('Lỗi: '+r.error,'bad');
  if(r.saved)say(`Đã lưu cặp thứ ${r.count}.`,'ok');
+ else if(r.duplicate)say(`Chưa lưu: bàn cờ gần như ở đúng chỗ của một ảnh đã chụp. Hãy di chuyển/nghiêng nó rồi chụp lại. Đã có ${r.count} cặp.`,'bad');
  else say(`Chưa lưu: ${r.left_found?'trái thấy':'trái KHÔNG thấy'} bàn cờ, ${r.right_found?'phải thấy':'phải KHÔNG thấy'}. Đã có ${r.count} cặp.`,'bad')};
 $('comp').onclick=async()=>{say('Đang tính, có thể mất vài chục giây…');const r=await call('/calib/compute',$('comp'));
  if(!r.ok)return say('Lỗi: '+(r.error||'không rõ'),'bad');
