@@ -50,6 +50,8 @@ struct Pipeline {
 	CStereoVisionForADAS stereo;
 	CSuNoVeMap snv;
 
+	bool normals = true;   // surface normals cost time and clutter the live view
+
 	explicit Pipeline(StereoCamParam_t p) : param(p), stereo(param), snv(param) {}
 
 	// Runs the algorithm on one pair; returns the processing time in ms.
@@ -58,7 +60,7 @@ struct Pipeline {
 		int64 t = getTickCount();
 		stereo.Objectness(imgLeft, imgRight);
 		stereo.m_matDisp16.convertTo(imgDisp8, CV_8U, 255 / (param.m_nNumberOfDisp * 16.));
-		snv.Compute(imgDisp8);
+		if (normals) snv.Compute(imgDisp8);
 		return (getTickCount() - t) * 1000. / getTickFrequency();
 	}
 
@@ -67,6 +69,7 @@ struct Pipeline {
 	{
 		Mat img;
 		applyColorMap(imgDisp8, img, COLORMAP_JET);
+		if (!normals) return img;
 		const double f = param.objCamParam.m_dFocalLength;
 		const Size src = param.objCamParam.m_sizeSrc;
 		for (size_t i = 0; i < snv.m_objValidSNVs.size(); i++) {
@@ -118,7 +121,7 @@ static int RunSequence(const string& dataDir, const string& outDir)
 		resize(imgDispColor, imgDispColor, sz);
 		label(imgResult, format("Frame %d  |  Objects (distance)  |  %.0f ms", cntFrame, dMs));
 		label(imgStixel, "Stixels");
-		label(imgDispColor, "Disparity (red = near) + surface normals");
+		label(imgDispColor, "Disparity (red = near)");
 		Mat imgPanel;
 		vconcat(vector<Mat>{imgResult, imgStixel, imgDispColor}, imgPanel);
 		snprintf(chOut, sizeof chOut, "%s/%010d.jpg", outDir.c_str(), cntFrame);
@@ -227,6 +230,60 @@ static bool LoadCalibration(const string& path, Calibration& c)
 	return true;
 }
 
+// Obstacles closer than maxDist, found from the disparity alone. The original algorithm
+// first fits the road and then looks for things standing on it; indoors, with no floor in
+// view, it finds nothing. This finds blobs of near disparity instead.
+struct NearObstacle {
+	Rect box;
+	double dist;  // metres, median over the blob
+};
+
+static vector<NearObstacle> FindNearObstacles(const Mat& disp16, const StereoCamParam_t& p, double maxDist)
+{
+	const double fB = p.objCamParam.m_dFocalLength * p.m_dBaseLine;
+	Mat disp;
+	disp16.convertTo(disp, CV_32F, 1. / 16);
+	Mat mask = disp >= fB / maxDist;
+	// textureless surfaces only match at their edges: close the gaps between the edges
+	morphologyEx(mask, mask, MORPH_OPEN, getStructuringElement(MORPH_RECT, Size(3, 3)));
+	Mat solid;
+	morphologyEx(mask, solid, MORPH_CLOSE, getStructuringElement(MORPH_ELLIPSE, Size(31, 31)));
+	Mat labels, stats, centroids;
+	int n = connectedComponentsWithStats(solid, labels, stats, centroids, 8, CV_32S);
+	const int minArea = disp.rows * disp.cols / 150;
+	vector<NearObstacle> out;
+	for (int i = 1; i < n; i++) {
+		if (stats.at<int>(i, CC_STAT_AREA) < minArea) continue;
+		Rect box(stats.at<int>(i, CC_STAT_LEFT), stats.at<int>(i, CC_STAT_TOP),
+		         stats.at<int>(i, CC_STAT_WIDTH), stats.at<int>(i, CC_STAT_HEIGHT));
+		vector<float> d;
+		for (int y = box.y; y < box.y + box.height; y++)
+			for (int x = box.x; x < box.x + box.width; x++)
+				if (labels.at<int>(y, x) == i && mask.at<uchar>(y, x)) d.push_back(disp.at<float>(y, x));
+		if (d.size() < 200) continue;  // mostly filled-in gap, too little real data
+		nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+		out.push_back({box, fB / d[d.size() / 2]});
+	}
+	sort(out.begin(), out.end(), [](const NearObstacle& a, const NearObstacle& b) { return a.dist < b.dist; });
+	return out;
+}
+
+static void DrawNearObstacles(Mat& img, const vector<NearObstacle>& obs)
+{
+	for (const NearObstacle& o : obs) {
+		Scalar c = o.dist < 0.8 ? Scalar(0, 0, 255) : o.dist < 1.5 ? Scalar(0, 140, 255) : Scalar(0, 220, 255);
+		rectangle(img, o.box, c, 2);
+		string t = format("%.2f m", o.dist);
+		int base = 0;
+		Size ts = getTextSize(t, FONT_HERSHEY_SIMPLEX, 0.7, 2, &base);
+		Point org(o.box.x + 4, max(o.box.y, ts.height + 26) - 6);
+		rectangle(img, Rect(org.x - 3, org.y - ts.height - 4, ts.width + 6, ts.height + 9), c, FILLED);
+		putText(img, t, org, FONT_HERSHEY_SIMPLEX, 0.7, Scalar(0, 0, 0), 2, LINE_AA);
+	}
+}
+
+static const double NEAR_DIST_M = 2.0;  // live view boxes anything closer than this
+
 static int RunLive(const string& leftSrc, const string& rightSrc, const string& calibPath)
 {
 	Calibration calib;
@@ -238,6 +295,7 @@ static int RunLive(const string& leftSrc, const string& rightSrc, const string& 
 		        calib.param.objCamParam.m_sizeSrc.height);
 
 	Pipeline p(calibrated ? calib.param : CStereoVisionForADAS::InitStereoParam(KITTI));
+	p.normals = false;
 	const Size size = p.param.objCamParam.m_sizeSrc;
 	LatestFrame left, right;
 	if (!left.Open(leftSrc) || !right.Open(rightSrc)) {
@@ -277,17 +335,21 @@ static int RunLive(const string& leftSrc, const string& rightSrc, const string& 
 
 		Mat imgResult = imgLeft.clone(), imgStixel = imgLeft.clone();
 		p.stereo.Display(imgResult, imgStixel);
+		vector<NearObstacle> near;
+		if (calibrated) {
+			near = FindNearObstacles(p.stereo.m_matDisp16, p.param, NEAR_DIST_M);
+			DrawNearObstacles(imgResult, near);
+		}
 		Mat imgDispColor = p.DisparityView(imgDisp8);
 		resize(imgResult, imgResult, size);
 		resize(imgDispColor, imgDispColor, size);
 		if (calibrated)
-			label(imgResult, format("CALIBRATED  B=%.1f cm  f=%.0f px  |  %zu objects  |  %.0f ms/frame",
-			                        p.param.m_dBaseLine * 100, p.param.objCamParam.m_dFocalLength,
-			                        p.stereo.m_vecobjBB.size(), avgMs));
+			label(imgResult, format("CALIBRATED  B=%.1f cm  |  %zu road objects  |  %zu near (<%.0f m)  |  %.0f ms/frame",
+			                        p.param.m_dBaseLine * 100, p.stereo.m_vecobjBB.size(), near.size(), NEAR_DIST_M, avgMs));
 		else
 			label(imgResult, format("SIMULATION (uncalibrated cameras)  |  %zu objects  |  %.0f ms/frame",
 			                        p.stereo.m_vecobjBB.size(), avgMs));
-		label(imgDispColor, "Disparity (red = near) + surface normals");
+		label(imgDispColor, "Disparity (red = near)");
 		Mat imgPanel;
 		vconcat(imgResult, imgDispColor, imgPanel);
 

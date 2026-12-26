@@ -153,6 +153,7 @@ section{background:#16191b;border:1px solid #23272a;border-radius:8px;overflow:h
 .view{position:relative;background:#000;aspect-ratio:16/9}
 .view img{width:100%;height:100%;object-fit:contain;display:block}
 .msg{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#8a9499}
+.msg[hidden]{display:none}
 .tools{display:flex;gap:8px;padding:9px 12px;border-top:1px solid #23272a}
 button{font:inherit;font-size:13px;padding:7px 12px;border:1px solid #33393d;border-radius:6px;background:#1d2124;color:#e8eaeb;cursor:pointer}
 button:hover{border-color:#5b666c}
@@ -191,7 +192,8 @@ document.querySelectorAll('section[data-cam]').forEach(sec=>{
 async function poll(){
   try{const s=await (await fetch('/status',{cache:'no-store'})).json();
     for(const [cam,c] of Object.entries(s)){const k=cards[cam];if(!k)continue;
-      if(c.fps>0){k.st.innerHTML='<span class="live">● LIVE</span> '+c.fps.toFixed(0)+' fps'}
+      // some in-app browsers never fire onload for an MJPEG stream, so frames flowing is enough
+      if(c.fps>0){k.st.innerHTML='<span class="live">● LIVE</span> '+c.fps.toFixed(0)+' fps';k.msg.hidden=true}
       else{k.st.textContent=c.error?('Lỗi: '+c.error):'Đang kết nối…'}}
   }catch(e){}
   setTimeout(poll,2000);
