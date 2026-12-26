@@ -88,8 +88,10 @@ def compute(cols, rows, square_m):
     """Calibrates each camera, then the pair, and saves the rectification to RESULT."""
     with _lock:
         files = sorted(glob.glob(os.path.join(PAIRS_DIR, '*.npz')))
-        data = [np.load(f) for f in files]
-        data = [d for d in data if int(d['cols']) == cols and int(d['rows']) == rows]
+        loaded = [(f, np.load(f)) for f in files]
+        loaded = [(f, d) for f, d in loaded if int(d['cols']) == cols and int(d['rows']) == rows]
+        files_used = [f for f, _ in loaded]
+        data = [d for _, d in loaded]
         if len(data) < MIN_PAIRS:
             return {'ok': False, 'error': f'cần ít nhất {MIN_PAIRS} cặp ảnh với bàn cờ {cols}x{rows}, mới có {len(data)}'}
 
@@ -99,27 +101,53 @@ def compute(cols, rows, square_m):
         pts_l = [d['left'].astype(np.float32) for d in data]
         pts_r = [d['right'].astype(np.float32) for d in data]
 
-        rms_l, k1, d1, _, _ = cv2.calibrateCamera(obj, pts_l, SIZE, None, None)
-        rms_r, k2, d2, _, _ = cv2.calibrateCamera(obj, pts_r, SIZE, None, None)
+        rms_l, k1, d1, rv_l, tv_l = cv2.calibrateCamera(obj, pts_l, SIZE, None, None)
+        rms_r, k2, d2, rv_r, tv_r = cv2.calibrateCamera(obj, pts_r, SIZE, None, None)
+
+        # The two cameras are not triggered together, so a pair taken while the board
+        # (or the rig) was moving disagrees with the others about where one camera sits
+        # relative to the other. Keep the pairs that agree with the median.
+        rel = []
+        for a, b, c, d in zip(rv_l, tv_l, rv_r, tv_r):
+            ra, rb = cv2.Rodrigues(a)[0], cv2.Rodrigues(c)[0]
+            rel.append((d - rb @ ra.T @ b).ravel())
+        rel = np.array(rel)
+        dev = np.linalg.norm(rel - np.median(rel, axis=0), axis=1)
+        limit = 0.15 * np.linalg.norm(np.median(rel, axis=0))
+        keep = [i for i in range(len(data)) if dev[i] <= limit]
+        if len(keep) < MIN_PAIRS:
+            keep = sorted(np.argsort(dev)[:MIN_PAIRS].tolist())
+        dropped = [os.path.basename(files_used[i])[:3] for i in range(len(data)) if i not in keep]
+        obj_k = [obj[i] for i in keep]
+        pts_lk = [pts_l[i] for i in keep]
+        pts_rk = [pts_r[i] for i in keep]
+
         criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6)
-        rms, k1, d1, k2, d2, r, t, _, _ = cv2.stereoCalibrate(
-            obj, pts_l, pts_r, k1, d1, k2, d2, SIZE, criteria=criteria, flags=cv2.CALIB_FIX_INTRINSIC)
+        rms, k1, d1, k2, d2, r, t_full, _, _ = cv2.stereoCalibrate(
+            obj_k, pts_lk, pts_rk, k1, d1, k2, d2, SIZE, criteria=criteria, flags=cv2.CALIB_FIX_INTRINSIC)
+        # One camera may sit a few cm in front of the other. Rectifying with that forward
+        # offset turns the image planes far away from the cameras and blows the images up,
+        # so rectify as if both lenses were in one plane. Good enough for a simulation.
+        t = t_full.copy()
+        t[2, 0] = 0.0
         r1, r2, p1, p2, q, _, _ = cv2.stereoRectify(k1, d1, k2, d2, SIZE, r, t, alpha=0)
 
         fs = cv2.FileStorage(RESULT, cv2.FILE_STORAGE_WRITE)
         fs.write('width', SIZE[0])
         fs.write('height', SIZE[1])
-        for name, value in (('K1', k1), ('D1', d1), ('K2', k2), ('D2', d2), ('R', r), ('T', t),
+        for name, value in (('K1', k1), ('D1', d1), ('K2', k2), ('D2', d2), ('R', r), ('T', t), ('T_full', t_full),
                             ('R1', r1), ('R2', r2), ('P1', p1), ('P2', p2), ('Q', q)):
             fs.write(name, value)
         fs.write('rms_stereo', float(rms))
-        fs.write('pairs', len(data))
+        fs.write('pairs', len(keep))
         fs.release()
 
         baseline = float(np.linalg.norm(t))
         return {
             'ok': True,
-            'pairs': len(data),
+            'pairs': len(keep),
+            'dropped': dropped,
+            'forward_offset_cm': round(float(t_full[2, 0]) * 100, 1),
             'rms_left': round(float(rms_l), 3),
             'rms_right': round(float(rms_r), 3),
             'rms_stereo': round(float(rms), 3),
