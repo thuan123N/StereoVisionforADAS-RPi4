@@ -9,11 +9,14 @@ Ported to OpenCV 4 and headless use. Two modes:
       Each frame's objects, stixels and disparity are stacked into out_dir/%010d.jpg,
       and out_dir/index.html lists them.
 
-  ./stereovisionforadas --live <left_url> <right_url>
-      Simulation with two live MJPEG streams (any URL or device OpenCV can open).
-      Each frame is cropped to the KITTI geometry, processed, and written to stdout as a
-      JPEG, one after another (an MJPEG stream). Logs go to stderr.
-      The cameras are not a calibrated stereo pair, so distances are only illustrative.
+  ./stereovisionforadas --live <left_url> <right_url> [--calib stereo.yml]
+      Two live MJPEG streams (any URL or device OpenCV can open). Results are written to
+      stdout as JPEGs, one after another (an MJPEG stream). Logs go to stderr.
+      Without --calib: each frame is cropped to the KITTI geometry and the KITTI camera
+      parameters are used, so distances are only illustrative.
+      With --calib (written by camserver/calib.py): frames are rectified with the
+      calibration, processed at PROC_SCALE of its size, and the measured focal length and
+      baseline are used.
 
 Build with -DSHOW_WINDOWS to get the original windows back in sequence mode.
 Original: tkwoo (wtk1101@gmail.com), 2017.
@@ -43,9 +46,11 @@ static void label(Mat& img, const string& text)
 }
 
 struct Pipeline {
-	StereoCamParam_t param = CStereoVisionForADAS::InitStereoParam(KITTI);
-	CStereoVisionForADAS stereo{param};
-	CSuNoVeMap snv{param};
+	StereoCamParam_t param;
+	CStereoVisionForADAS stereo;
+	CSuNoVeMap snv;
+
+	explicit Pipeline(StereoCamParam_t p) : param(p), stereo(param), snv(param) {}
 
 	// Runs the algorithm on one pair; returns the processing time in ms.
 	double Process(Mat& imgLeft, Mat& imgRight, Mat& imgDisp8)
@@ -79,7 +84,7 @@ struct Pipeline {
 static int RunSequence(const string& dataDir, const string& outDir)
 {
 	mkdir(outDir.c_str(), 0755);
-	Pipeline p;
+	Pipeline p(CStereoVisionForADAS::InitStereoParam(KITTI));
 	char chLeft[512], chRight[512], chOut[512];
 	double dTotalMs = 0.;
 	int cntFrame = 0;
@@ -179,9 +184,60 @@ static Mat CropToKitti(const Mat& src, Size target)
 	return resized(Rect(0, (resized.rows - target.height) / 2, target.width, target.height)).clone();
 }
 
-static int RunLive(const string& leftSrc, const string& rightSrc)
+// Rectification maps plus the camera parameters measured by the chessboard calibration.
+struct Calibration {
+	Size calibSize;        // size the calibration was computed at
+	Mat mapLx, mapLy, mapRx, mapRy;
+	StereoCamParam_t param; // for the processing size
+};
+
+static const double PROC_SCALE = 0.75;  // process at 75% of the calibration size (960x540 for 1280x720)
+static const double MIN_DIST_M = 0.6;   // nearest distance the disparity search covers
+
+static bool LoadCalibration(const string& path, Calibration& c)
 {
-	Pipeline p;
+	FileStorage fs(path, FileStorage::READ);
+	if (!fs.isOpened()) return false;
+	Mat K1, D1, K2, D2, R1, R2, P1, P2, T;
+	int w = 0, h = 0;
+	fs["width"] >> w; fs["height"] >> h;
+	fs["K1"] >> K1; fs["D1"] >> D1; fs["K2"] >> K2; fs["D2"] >> D2;
+	fs["R1"] >> R1; fs["R2"] >> R2; fs["P1"] >> P1; fs["P2"] >> P2; fs["T"] >> T;
+	if (w <= 0 || h <= 0 || P1.empty() || T.empty()) return false;
+
+	c.calibSize = Size(w, h);
+	initUndistortRectifyMap(K1, D1, R1, P1, c.calibSize, CV_16SC2, c.mapLx, c.mapLy);
+	initUndistortRectifyMap(K2, D2, R2, P2, c.calibSize, CV_16SC2, c.mapRx, c.mapRy);
+
+	StereoCamParam_t& p = c.param;
+	CameraParam_t& cam = p.objCamParam;
+	cam.m_sizeSrc = Size((int)lround(w * PROC_SCALE), (int)lround(h * PROC_SCALE));
+	cam.m_dFocalLength = P1.at<double>(0, 0) * PROC_SCALE;
+	cam.m_dOx = P1.at<double>(0, 2) * PROC_SCALE;
+	cam.m_dOy = P1.at<double>(1, 2) * PROC_SCALE;
+	cam.m_dPitchDeg = 0.;      // camera assumed level; the ground is still found from the data
+	cam.m_dCameraHeight = 0.5;
+	p.m_dBaseLine = norm(T);   // metres, because the square size was given in metres
+	p.m_dMaxDist = 8.;         // indoor range
+	p.m_nWindowSize = 9;
+	// disparity of the nearest point we want, rounded up to a multiple of 16 as StereoBM needs
+	int nDisp = (int)ceil(cam.m_dFocalLength * p.m_dBaseLine / MIN_DIST_M / 16.) * 16;
+	p.m_nNumberOfDisp = min(max(nDisp, 32), 160);
+	CStereoVisionForADAS::PitchDegToVanishingLine(p);
+	return true;
+}
+
+static int RunLive(const string& leftSrc, const string& rightSrc, const string& calibPath)
+{
+	Calibration calib;
+	const bool calibrated = !calibPath.empty() && LoadCalibration(calibPath, calib);
+	if (!calibPath.empty() && !calibrated) fprintf(stderr, "error: cannot read calibration %s, using KITTI parameters\n", calibPath.c_str());
+	if (calibrated)
+		fprintf(stderr, "calibration: f=%.0f px, B=%.1f cm, %d disparities, %dx%d\n", calib.param.objCamParam.m_dFocalLength,
+		        calib.param.m_dBaseLine * 100, calib.param.m_nNumberOfDisp, calib.param.objCamParam.m_sizeSrc.width,
+		        calib.param.objCamParam.m_sizeSrc.height);
+
+	Pipeline p(calibrated ? calib.param : CStereoVisionForADAS::InitStereoParam(KITTI));
 	const Size size = p.param.objCamParam.m_sizeSrc;
 	LatestFrame left, right;
 	if (!left.Open(leftSrc) || !right.Open(rightSrc)) {
@@ -201,7 +257,20 @@ static int RunLive(const string& leftSrc, const string& rightSrc)
 		lastL = sL;
 		lastR = sR;
 
-		Mat imgLeft = CropToKitti(rawL, size), imgRight = CropToKitti(rawR, size);
+		Mat imgLeft, imgRight;
+		if (calibrated) {
+			// both cameras to the calibration size, rectify so matching points share a row, then scale down
+			Mat l, r;
+			resize(rawL, l, calib.calibSize, 0, 0, INTER_AREA);
+			resize(rawR, r, calib.calibSize, 0, 0, INTER_AREA);
+			remap(l, l, calib.mapLx, calib.mapLy, INTER_LINEAR);
+			remap(r, r, calib.mapRx, calib.mapRy, INTER_LINEAR);
+			resize(l, imgLeft, size, 0, 0, INTER_AREA);
+			resize(r, imgRight, size, 0, 0, INTER_AREA);
+		} else {
+			imgLeft = CropToKitti(rawL, size);
+			imgRight = CropToKitti(rawR, size);
+		}
 		Mat imgDisp8;
 		double dMs = p.Process(imgLeft, imgRight, imgDisp8);
 		avgMs = frames++ ? 0.9 * avgMs + 0.1 * dMs : dMs;
@@ -211,8 +280,13 @@ static int RunLive(const string& leftSrc, const string& rightSrc)
 		Mat imgDispColor = p.DisparityView(imgDisp8);
 		resize(imgResult, imgResult, size);
 		resize(imgDispColor, imgDispColor, size);
-		label(imgResult, format("SIMULATION (uncalibrated cameras)  |  %zu objects  |  %.0f ms/frame",
-		                        p.stereo.m_vecobjBB.size(), avgMs));
+		if (calibrated)
+			label(imgResult, format("CALIBRATED  B=%.1f cm  f=%.0f px  |  %zu objects  |  %.0f ms/frame",
+			                        p.param.m_dBaseLine * 100, p.param.objCamParam.m_dFocalLength,
+			                        p.stereo.m_vecobjBB.size(), avgMs));
+		else
+			label(imgResult, format("SIMULATION (uncalibrated cameras)  |  %zu objects  |  %.0f ms/frame",
+			                        p.stereo.m_vecobjBB.size(), avgMs));
 		label(imgDispColor, "Disparity (red = near) + surface normals");
 		Mat imgPanel;
 		vconcat(imgResult, imgDispColor, imgPanel);
@@ -230,11 +304,13 @@ static int RunLive(const string& leftSrc, const string& rightSrc)
 int main(int argc, char** argv)
 {
 	if (argc >= 2 && string(argv[1]) == "--live") {
-		if (argc < 4) {
-			cerr << "usage: " << argv[0] << " --live <left_url> <right_url>" << endl;
+		string calibPath;
+		if (argc == 6 && string(argv[4]) == "--calib") calibPath = argv[5];
+		if (argc != 4 && calibPath.empty()) {
+			cerr << "usage: " << argv[0] << " --live <left_url> <right_url> [--calib stereo.yml]" << endl;
 			return 2;
 		}
-		return RunLive(argv[2], argv[3]);
+		return RunLive(argv[2], argv[3], calibPath);
 	}
 	return RunSequence(argc > 1 ? argv[1] : "./data", argc > 2 ? argv[2] : "./out");
 }

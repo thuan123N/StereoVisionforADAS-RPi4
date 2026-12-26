@@ -68,10 +68,20 @@ Then open `http://<pi-address>:8000`. The page shows:
 
 - the IMX219 camera (1920x1080, rotated 180°)
 - the USB webcam (1280x720)
-- the stereo simulation, with objects, distances and the disparity map
+- the stereo view, with objects, distances and the disparity map (the webcam is the left eye, the IMX219 the right)
 - the KITTI results at `/kitti/`, if `~/stereo/out` exists
 
 Each camera starts when someone opens the page and stops 10 seconds after the last viewer leaves. The page has no password: anyone on the same network can see the cameras.
+
+## Calibrate the two cameras
+
+Open `http://<pi-address>:8000/calib`:
+
+1. Show the chessboard from `/calib/board` full screen on a laptop or phone, and measure one square with a ruler.
+2. Hold it where both cameras see the whole board, keep it still, and press **Chụp cặp ảnh** (capture). Repeat from 15 to 25 positions: near, far, left, right, tilted.
+3. Press **Tính hiệu chỉnh** (compute). A stereo error under 1 px is good. The rectified preview should show each point on the same green line in both images.
+
+The result is saved to `~/stereo/calib/stereo.yml`. From then on the live stereo view rectifies both frames, processes them at 960x540, and uses the measured focal length and baseline instead of the KITTI values (`--calib`). Recalibrate if the cameras move.
 
 ## License
 
