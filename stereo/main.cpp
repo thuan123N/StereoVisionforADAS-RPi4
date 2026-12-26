@@ -240,6 +240,7 @@ static bool LoadCalibration(const string& path, Calibration& c)
 struct NearObstacle {
 	Rect box;
 	double dist;  // metres, median over the blob
+	size_t pts;   // matched pixels behind it
 };
 
 // Share of a box's pixels that must hold a real match, per distance band. Mismatches on
@@ -278,21 +279,31 @@ static vector<NearObstacle> FindNearObstacles(const Mat& disp16, const StereoCam
 			if (d.size() < 300) continue;  // mostly filled-in gap, too little real data
 			double density = (double)d.size() / box.area();
 			nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
-			NearObstacle o{box, fB / d[d.size() / 2]};
+			NearObstacle o{box, fB / d[d.size() / 2], d.size()};
 			if (getenv("NEAR_DEBUG"))
 				fprintf(stderr, "band %d box %dx%d at %d,%d  pts %zu  density %.3f  dist %.2f\n", b, box.width, box.height,
 				        box.x, box.y, d.size(), density, o.dist);
 			if (density < NEAR_MIN_DENSITY[b]) continue;  // scattered mismatches, not a surface
-			// the same object seen in two overlapping bands: keep the box with more data
-			bool dup = false;
-			for (NearObstacle& k : out)
-				if ((k.box & o.box).area() > 0.6 * min(k.box.area(), o.box.area()) && fabs(k.dist - o.dist) < 0.25 * k.dist) {
-					if (o.box.area() > k.box.area()) k = o;
-					dup = true;
-					break;
-				}
-			if (!dup) out.push_back(o);
+			out.push_back(o);
 		}
+	}
+	// A sparse disparity map breaks one object into pieces, and an object on a band boundary
+	// is found in both bands. Merge boxes that touch (within GAP px) and lie at about the same
+	// distance; a hand-held object well in front of a person stays separate.
+	const int GAP = disp.cols / 40;
+	for (bool merged = true; merged;) {
+		merged = false;
+		for (size_t i = 0; i < out.size() && !merged; i++)
+			for (size_t j = i + 1; j < out.size() && !merged; j++) {
+				NearObstacle &a = out[i], &b = out[j];
+				Rect grown(a.box.x - GAP, a.box.y - GAP, a.box.width + 2 * GAP, a.box.height + 2 * GAP);
+				if ((grown & b.box).area() == 0 || fabs(a.dist - b.dist) > 0.2 * min(a.dist, b.dist)) continue;
+				a.dist = (a.dist * a.pts + b.dist * b.pts) / (a.pts + b.pts);
+				a.pts += b.pts;
+				a.box |= b.box;
+				out.erase(out.begin() + j);
+				merged = true;
+			}
 	}
 	// far first, so near boxes are drawn on top
 	sort(out.begin(), out.end(), [](const NearObstacle& a, const NearObstacle& b) { return a.dist > b.dist; });
