@@ -195,7 +195,7 @@ struct Calibration {
 };
 
 static const double PROC_SCALE = 0.75;  // process at 75% of the calibration size (960x540 for 1280x720)
-static const double MIN_DIST_M = 0.4;   // nearest distance the disparity search covers
+static const double MIN_DIST_M = 0.6;   // nearest distance the disparity search covers
 
 static bool LoadCalibration(const string& path, Calibration& c)
 {
@@ -223,10 +223,6 @@ static bool LoadCalibration(const string& path, Calibration& c)
 	p.m_dBaseLine = norm(T);   // metres, because the square size was given in metres
 	p.m_dMaxDist = 8.;         // indoor range
 	p.m_nWindowSize = 9;
-	// the wide near search finds false matches on plain or dark areas: keep only points
-	// that match the same way from the right image, and only clear winners
-	p.m_nDisp12MaxDiff = 1;
-	p.m_nUniquenessRatio = 10;
 	// disparity of the nearest point we want, rounded up to a multiple of 16 as StereoBM needs
 	int nDisp = (int)ceil(cam.m_dFocalLength * p.m_dBaseLine / MIN_DIST_M / 16.) * 16;
 	p.m_nNumberOfDisp = min(max(nDisp, 32), 160);
@@ -240,73 +236,35 @@ static bool LoadCalibration(const string& path, Calibration& c)
 struct NearObstacle {
 	Rect box;
 	double dist;  // metres, median over the blob
-	size_t pts;   // matched pixels behind it
 };
-
-// Share of a box's pixels that must hold a real match, per distance band. Mismatches on
-// dark or plain areas scatter, and the nearest band, with the widest search, gets the most.
-static const double NEAR_MIN_DENSITY[] = {0.12, 0.08, 0.06, 0.06};
 
 static vector<NearObstacle> FindNearObstacles(const Mat& disp16, const StereoCamParam_t& p, double maxDist)
 {
 	const double fB = p.objCamParam.m_dFocalLength * p.m_dBaseLine;
 	Mat disp;
 	disp16.convertTo(disp, CV_32F, 1. / 16);
-	Mat valid = disp >= fB / maxDist;
-	morphologyEx(valid, valid, MORPH_OPEN, getStructuringElement(MORPH_RECT, Size(3, 3)));
-	const int minArea = disp.rows * disp.cols / 200;
-	const Mat closeKernel = getStructuringElement(MORPH_ELLIPSE, Size(21, 21));
+	Mat mask = disp >= fB / maxDist;
+	// textureless surfaces only match at their edges: close the gaps between the edges
+	morphologyEx(mask, mask, MORPH_OPEN, getStructuringElement(MORPH_RECT, Size(3, 3)));
+	Mat solid;
+	morphologyEx(mask, solid, MORPH_CLOSE, getStructuringElement(MORPH_ELLIPSE, Size(31, 31)));
+	Mat labels, stats, centroids;
+	int n = connectedComponentsWithStats(solid, labels, stats, centroids, 8, CV_32S);
+	const int minArea = disp.rows * disp.cols / 150;
 	vector<NearObstacle> out;
-	// One pass per distance band, so a hand-held object is not merged with the person behind it.
-	// Bands overlap by 15% so an object on a boundary is still found whole in one of them.
-	const double edges[] = {0., 0.6, 0.9, 1.3, maxDist};
-	for (int b = 0; b + 1 < (int)(sizeof edges / sizeof edges[0]); b++) {
-		double zNear = edges[b] * 0.85, zFar = edges[b + 1] * 1.15;
-		Mat band = valid & (disp >= fB / zFar);
-		if (zNear > 0) band &= disp < fB / zNear;
-		// textureless surfaces only match at their edges: close the gaps between the edges
-		Mat solid, labels, stats, centroids;
-		morphologyEx(band, solid, MORPH_CLOSE, closeKernel);
-		int n = connectedComponentsWithStats(solid, labels, stats, centroids, 8, CV_32S);
-		for (int i = 1; i < n; i++) {
-			if (stats.at<int>(i, CC_STAT_AREA) < minArea) continue;
-			Rect box(stats.at<int>(i, CC_STAT_LEFT), stats.at<int>(i, CC_STAT_TOP),
-			         stats.at<int>(i, CC_STAT_WIDTH), stats.at<int>(i, CC_STAT_HEIGHT));
-			vector<float> d;
-			for (int y = box.y; y < box.y + box.height; y++)
-				for (int x = box.x; x < box.x + box.width; x++)
-					if (labels.at<int>(y, x) == i && band.at<uchar>(y, x)) d.push_back(disp.at<float>(y, x));
-			if (d.size() < 300) continue;  // mostly filled-in gap, too little real data
-			double density = (double)d.size() / box.area();
-			nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
-			NearObstacle o{box, fB / d[d.size() / 2], d.size()};
-			if (getenv("NEAR_DEBUG"))
-				fprintf(stderr, "band %d box %dx%d at %d,%d  pts %zu  density %.3f  dist %.2f\n", b, box.width, box.height,
-				        box.x, box.y, d.size(), density, o.dist);
-			if (density < NEAR_MIN_DENSITY[b]) continue;  // scattered mismatches, not a surface
-			out.push_back(o);
-		}
+	for (int i = 1; i < n; i++) {
+		if (stats.at<int>(i, CC_STAT_AREA) < minArea) continue;
+		Rect box(stats.at<int>(i, CC_STAT_LEFT), stats.at<int>(i, CC_STAT_TOP),
+		         stats.at<int>(i, CC_STAT_WIDTH), stats.at<int>(i, CC_STAT_HEIGHT));
+		vector<float> d;
+		for (int y = box.y; y < box.y + box.height; y++)
+			for (int x = box.x; x < box.x + box.width; x++)
+				if (labels.at<int>(y, x) == i && mask.at<uchar>(y, x)) d.push_back(disp.at<float>(y, x));
+		if (d.size() < 200) continue;  // mostly filled-in gap, too little real data
+		nth_element(d.begin(), d.begin() + d.size() / 2, d.end());
+		out.push_back({box, fB / d[d.size() / 2]});
 	}
-	// A sparse disparity map breaks one object into pieces, and an object on a band boundary
-	// is found in both bands. Merge boxes that touch (within GAP px) and lie at about the same
-	// distance; a hand-held object well in front of a person stays separate.
-	const int GAP = disp.cols / 40;
-	for (bool merged = true; merged;) {
-		merged = false;
-		for (size_t i = 0; i < out.size() && !merged; i++)
-			for (size_t j = i + 1; j < out.size() && !merged; j++) {
-				NearObstacle &a = out[i], &b = out[j];
-				Rect grown(a.box.x - GAP, a.box.y - GAP, a.box.width + 2 * GAP, a.box.height + 2 * GAP);
-				if ((grown & b.box).area() == 0 || fabs(a.dist - b.dist) > 0.2 * min(a.dist, b.dist)) continue;
-				a.dist = (a.dist * a.pts + b.dist * b.pts) / (a.pts + b.pts);
-				a.pts += b.pts;
-				a.box |= b.box;
-				out.erase(out.begin() + j);
-				merged = true;
-			}
-	}
-	// far first, so near boxes are drawn on top
-	sort(out.begin(), out.end(), [](const NearObstacle& a, const NearObstacle& b) { return a.dist > b.dist; });
+	sort(out.begin(), out.end(), [](const NearObstacle& a, const NearObstacle& b) { return a.dist < b.dist; });
 	return out;
 }
 
